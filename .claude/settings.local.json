@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:www.zinprex.com)",
+      "Bash(npm install *)",
+      "Bash(cat C:\\\\Users\\\\User\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\084c9ac148d59a3f\\\\afea949d-62b8-4f51-b9ef-cd40aba42f39\\\\tasks\\\\bj052v00f.output)",
+      "Bash(npm cache *)"
+    ]
+  }
+}

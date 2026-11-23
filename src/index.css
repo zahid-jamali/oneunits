@@ -1,0 +1,152 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    @apply box-border;
+  }
+
+  html {
+    @apply h-full overflow-hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    @apply h-full bg-paint-bg text-paint-text font-sans antialiased;
+    overscroll-behavior: none;
+  }
+
+  #root {
+    @apply h-full;
+  }
+
+  /* Hide scrollbar but allow scrolling */
+  .scrollbar-hide {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .scrollbar-hide::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Touch action for canvas */
+  .canvas-touch {
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
+@layer components {
+  /* Paint App Toolbar Button */
+  .tool-btn {
+    @apply flex flex-col items-center justify-center p-2 rounded-lg
+           bg-paint-surface hover:bg-paint-surfaceHover
+           text-paint-text text-xs font-medium
+           transition-colors duration-150
+           min-w-[56px] min-h-[56px]
+           active:scale-[0.95];
+  }
+
+  .tool-btn.active {
+    @apply bg-paint-primary/20 text-paint-primary;
+  }
+
+  .tool-btn:disabled {
+    @apply opacity-40 pointer-events-none;
+  }
+
+  /* Color Swatch */
+  .color-swatch {
+    @apply w-8 h-8 rounded-full border-2 border-transparent
+           transition-all duration-150
+           cursor-pointer
+           hover:scale-110 hover:border-paint-textMuted;
+  }
+
+  .color-swatch.active {
+    @apply border-paint-text ring-2 ring-paint-primary ring-offset-2 ring-offset-paint-surface;
+  }
+
+  /* Auth Input */
+  .auth-input {
+    @apply w-full px-4 py-3 rounded-lg
+           bg-paint-surface border border-paint-border
+           text-paint-text placeholder-paint-textDim
+           focus:outline-none focus:ring-2 focus:ring-paint-primary focus:border-transparent
+           transition-all duration-150;
+  }
+
+  .auth-btn {
+    @apply w-full py-3 px-4 rounded-lg font-semibold text-base
+           transition-all duration-150
+           active:scale-[0.98]
+           disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .auth-btn-primary {
+    @apply auth-btn bg-paint-primary text-paint-bg hover:bg-paint-primaryHover;
+  }
+
+  .auth-btn-secondary {
+    @apply auth-btn bg-paint-surfaceHover text-paint-text hover:bg-paint-surface;
+  }
+
+  /* Chat Message Bubbles */
+  .msg-bubble {
+    @apply max-w-[75%] px-4 py-2 rounded-2xl
+           animate-fade-in;
+  }
+
+  .msg-bubble-sent {
+    @apply msg-bubble bg-paint-primary text-paint-bg rounded-br-md;
+  }
+
+  .msg-bubble-received {
+    @apply msg-bubble bg-paint-surface text-paint-text rounded-bl-md;
+  }
+
+  /* Chat Input */
+  .chat-input {
+    @apply flex-1 px-4 py-2.5 rounded-full
+           bg-paint-surface border border-paint-border
+           text-paint-text placeholder-paint-textDim
+           focus:outline-none focus:ring-2 focus:ring-paint-primary focus:border-transparent
+           resize-none;
+  }
+
+  /* Page Container */
+  .page-container {
+    @apply min-h-screen flex flex-col;
+  }
+
+  .page-content {
+    @apply flex-1 overflow-y-auto px-4 pb-safe-bottom;
+  }
+}
+
+@layer utilities {
+  /* Hide chat content in the OS app switcher */
+  .privacy-blur #root {
+    filter: blur(24px);
+  }
+
+  .text-balance {
+    text-wrap: balance;
+  }
+
+  .animate-in {
+    animation: fadeIn 0.2s ease-out;
+  }
+
+  /* Canvas drawing cursor */
+  .draw-cursor {
+    cursor: crosshair !important;
+  }
+
+  .erase-cursor {
+    cursor: cell !important;
+  }
+}
