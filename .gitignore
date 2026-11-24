@@ -28,8 +28,5 @@ npm-debug.log*
 .cache/
 .eslintcache
 
-# Generated icons (PNG)
-public/icons/*.png
-
 # Test coverage
 coverage/

@@ -1,6 +1,7 @@
 import { useRef, useEffect, useState, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { usePaint } from '../context/PaintContext'
+import { usePrivacy } from '../context/PrivacyContext'
 
 const COLORS = [
   '#000000', '#ffffff', '#808080', '#ff0000', '#ff7f00', '#ffd400', '#00c853',
@@ -16,6 +17,7 @@ let lastSnapshot = null
 
 export default function PaintApp() {
   const navigate = useNavigate()
+  const { unlock } = usePrivacy()
   const {
     tool, setTool, brushSize, setBrushSize, brushColor, setBrushColor,
     opacity, setOpacity, drawings, addDrawing, deleteDrawing,
@@ -89,6 +91,7 @@ export default function PaintApp() {
     tapsRef.current = [...tapsRef.current.filter((t) => now - t < SECRET_WINDOW_MS), now]
     if (tapsRef.current.length >= SECRET_TAPS) {
       tapsRef.current = []
+      unlock()
       navigate('/secret')
     }
     return true

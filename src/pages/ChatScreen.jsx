@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { useChat } from '../context/ChatContext'
+import { usePrivacy } from '../context/PrivacyContext'
 import { api, getChatKey } from '../services/api'
 import { decryptFile, safetyNumber } from '../services/crypto'
 import { getMessages as getCachedMessages, replaceChatMessages, getOutbox } from '../services/db'
@@ -18,6 +19,7 @@ export default function ChatScreen() {
   const me = user.id
   const { userId: otherId } = useParams()
   const navigate = useNavigate()
+  const { openFilePicker } = usePrivacy()
   const {
     profiles, loadProfile, sendMessage, notify, addListener, blockUser, unblockUser, clearChat,
     online, wsConnected, decryptMessages, getChatCrypto, trustNewKey,
@@ -366,7 +368,7 @@ export default function ChatScreen() {
       ) : (
         <div className="bg-paint-toolbar border-t border-paint-border pb-[env(safe-area-inset-bottom)]">
           <div className="flex items-end gap-2 p-3">
-            <button onClick={() => fileRef.current?.click()} disabled={uploading || !canSend || !online}
+            <button onClick={() => openFilePicker(fileRef.current)} disabled={uploading || !canSend || !online}
               className="p-3 rounded-full bg-paint-surface hover:bg-paint-surfaceHover text-paint-text flex-shrink-0 disabled:opacity-50" aria-label="Send photo">
               {uploading ? (
                 <span className="block w-5 h-5 border-2 border-paint-primary border-t-transparent rounded-full animate-spin" />

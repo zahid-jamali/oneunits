@@ -5,6 +5,7 @@ import App from './App'
 import { AuthProvider } from './context/AuthContext'
 import { PaintProvider } from './context/PaintContext'
 import { ChatProvider } from './context/ChatContext'
+import { PrivacyProvider } from './context/PrivacyContext'
 import './index.css'
 
 // In development, remove any service worker left over from a production build
@@ -17,11 +18,13 @@ ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <BrowserRouter>
       <AuthProvider>
+        <PrivacyProvider>
         <PaintProvider>
           <ChatProvider>
             <App />
           </ChatProvider>
         </PaintProvider>
+        </PrivacyProvider>
       </AuthProvider>
     </BrowserRouter>
   </React.StrictMode>

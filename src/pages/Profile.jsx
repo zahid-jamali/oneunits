@@ -2,12 +2,14 @@ import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { useChat } from '../context/ChatContext'
+import { usePrivacy } from '../context/PrivacyContext'
 import BottomNav from '../components/BottomNav'
 
 export default function Profile() {
   const navigate = useNavigate()
   const { user, updateProfile, logout } = useAuth()
   const { uploadAvatar } = useChat()
+  const { openFilePicker, lock } = usePrivacy()
 
   const [displayName, setDisplayName] = useState('')
   const [bio, setBio] = useState('')
@@ -27,7 +29,7 @@ export default function Profile() {
   }, [user])
 
   const handleAvatarSelect = () => {
-    fileInputRef.current?.click()
+    openFilePicker(fileInputRef.current)
   }
 
   const handleAvatarChange = async (e) => {
@@ -86,7 +88,7 @@ export default function Profile() {
 
   const handleLogout = async () => {
     if (confirm('Are you sure you want to logout?')) {
-      navigate('/', { replace: true })
+      lock()
       await logout()
     }
   }

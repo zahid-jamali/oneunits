@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { useChat } from '../context/ChatContext'
 import { usePaint } from '../context/PaintContext'
+import { usePrivacy } from '../context/PrivacyContext'
 import { api } from '../services/api'
 import { getDrawings, deleteDrawing, clearChatData } from '../services/db'
 import BottomNav from '../components/BottomNav'
@@ -37,6 +38,7 @@ export default function Settings() {
   const { user, logout } = useAuth()
   const { unblockUser, loadProfile, profiles } = useChat()
   const { drawings } = usePaint()
+  const { lock } = usePrivacy()
   const [blocked, setBlocked] = useState(null)
   const [showBlocked, setShowBlocked] = useState(false)
   const [msg, setMsg] = useState('')
@@ -74,7 +76,7 @@ export default function Settings() {
     const keepUser = user
     await clearChatData()
     // clearChatData also removes the saved session; sign out cleanly
-    navigate('/', { replace: true })
+    lock()
     await logout()
     flash(`Cleared local data for ${keepUser.email}`)
   }
@@ -91,7 +93,7 @@ export default function Settings() {
 
   const handleLogout = async () => {
     if (!confirm('Are you sure you want to logout?')) return
-    navigate('/', { replace: true })
+    lock()
     await logout()
   }
 
