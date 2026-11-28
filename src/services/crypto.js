@@ -15,6 +15,10 @@ const subtle = crypto.subtle
 
 const PBKDF2_ITERATIONS = 600000
 const ECDH = { name: 'ECDH', namedCurve: 'P-256' }
+// Separate signing identity (ECDSA P-256 / SHA-256). Every message row is signed by
+// its sender, because the project API key is public and anyone could insert rows.
+const ECDSA = { name: 'ECDSA', namedCurve: 'P-256' }
+const ECDSA_SIGN = { name: 'ECDSA', hash: 'SHA-256' }
 export const CIPHER_PREFIX = 'e1:'
 
 // ---- base64 helpers ----
@@ -43,27 +47,103 @@ async function passwordKey(password, saltB64) {
   )
 }
 
-/** Create a new identity. Returns what to store on the server + the local CryptoKey. */
+async function wrapKey(pwKey, pkcs8) {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const wrapped = await subtle.encrypt({ name: 'AES-GCM', iv }, pwKey, pkcs8)
+  return `${toB64(iv)}.${toB64(wrapped)}`
+}
+
+async function unwrapKey(pwKey, packed) {
+  const [ivB64, ctB64] = packed.split('.')
+  return subtle.decrypt({ name: 'AES-GCM', iv: fromB64(ivB64) }, pwKey, fromB64(ctB64))
+}
+
+async function newSigningKey(pwKey) {
+  const pair = await subtle.generateKey(ECDSA, true, ['sign', 'verify'])
+  const signPublicKey = toB64(await subtle.exportKey('spki', pair.publicKey))
+  const pkcs8 = await subtle.exportKey('pkcs8', pair.privateKey)
+  const encSignPrivateKey = await wrapKey(pwKey, pkcs8)
+  // Re-import so the copy kept on this device is non-extractable
+  const signPrivateKey = await subtle.importKey('pkcs8', pkcs8, ECDSA, false, ['sign'])
+  return { server: { signPublicKey, encSignPrivateKey }, local: { signPrivateKey, signPublicKey } }
+}
+
+/** Create a new identity (encryption + signing keys). Returns what to store on the server + local CryptoKeys. */
 export async function createIdentity(password) {
   const pair = await subtle.generateKey(ECDH, true, ['deriveKey'])
   const publicKey = toB64(await subtle.exportKey('spki', pair.publicKey))
   const pkcs8 = await subtle.exportKey('pkcs8', pair.privateKey)
   const salt = toB64(crypto.getRandomValues(new Uint8Array(16)))
-  const iv = crypto.getRandomValues(new Uint8Array(12))
-  const wrapped = await subtle.encrypt({ name: 'AES-GCM', iv }, await passwordKey(password, salt), pkcs8)
+  const pwKey = await passwordKey(password, salt)
+  const encPrivateKey = await wrapKey(pwKey, pkcs8)
   const privateKey = await subtle.importKey('pkcs8', pkcs8, ECDH, false, ['deriveKey'])
+  const signing = await newSigningKey(pwKey)
   return {
-    server: { publicKey, encPrivateKey: `${toB64(iv)}.${toB64(wrapped)}`, keySalt: salt },
-    local: { privateKey, publicKey },
+    server: { publicKey, encPrivateKey, keySalt: salt, ...signing.server },
+    local: { privateKey, publicKey, ...signing.local },
   }
 }
 
-/** Decrypt the server copy of the private key with the password. Throws if the password is wrong. */
-export async function unlockIdentity(password, { publicKey, encPrivateKey, keySalt }) {
-  const [ivB64, ctB64] = encPrivateKey.split('.')
-  const pkcs8 = await subtle.decrypt({ name: 'AES-GCM', iv: fromB64(ivB64) }, await passwordKey(password, keySalt), fromB64(ctB64))
+/** Adds a signing key to an existing identity (accounts created before signatures existed). */
+export async function createSigningKey(password, keySalt) {
+  return newSigningKey(await passwordKey(password, keySalt))
+}
+
+/**
+ * Decrypt the server copy of the private keys with the password. Throws if the password is wrong.
+ * The signing key fields are optional (older accounts); signPrivateKey is null then.
+ */
+export async function unlockIdentity(password, { publicKey, encPrivateKey, keySalt, signPublicKey, encSignPrivateKey }) {
+  const pwKey = await passwordKey(password, keySalt)
+  const pkcs8 = await unwrapKey(pwKey, encPrivateKey)
   const privateKey = await subtle.importKey('pkcs8', pkcs8, ECDH, false, ['deriveKey'])
-  return { privateKey, publicKey }
+  let signPrivateKey = null
+  if (signPublicKey && encSignPrivateKey) {
+    signPrivateKey = await subtle.importKey('pkcs8', await unwrapKey(pwKey, encSignPrivateKey), ECDSA, false, ['sign'])
+  }
+  return { privateKey, publicKey, signPrivateKey, signPublicKey: signPrivateKey ? signPublicKey : null }
+}
+
+// ---- message signatures ----
+// The signed bytes are a JSON array of every field that gives a message its meaning,
+// so a row can't be altered, re-addressed, re-dated or moved to another chat.
+function messageSigningInput(m) {
+  return enc.encode(JSON.stringify([
+    'oneunit-msg-v1', m.id, m.chatKey, m.senderId, m.recipientId,
+    m.type, m.content, m.mediaUrl || '', Number(m.createdAt),
+  ]))
+}
+
+// "Delete for everyone" wipes the content, so the sender signs a tombstone instead
+function tombstoneSigningInput(m) {
+  return enc.encode(JSON.stringify([
+    'oneunit-del-v1', m.id, m.chatKey, m.senderId, m.recipientId, Number(m.createdAt),
+  ]))
+}
+
+export async function signMessage(signPrivateKey, m, { tombstone = false } = {}) {
+  const data = tombstone ? tombstoneSigningInput(m) : messageSigningInput(m)
+  return toB64(await subtle.sign(ECDSA_SIGN, signPrivateKey, data))
+}
+
+const verifyKeyCache = new Map() // signPublicKey b64 -> CryptoKey
+
+async function importVerifyKey(b64) {
+  if (verifyKeyCache.has(b64)) return verifyKeyCache.get(b64)
+  const key = await subtle.importKey('spki', fromB64(b64), ECDSA, false, ['verify'])
+  verifyKeyCache.set(b64, key)
+  return key
+}
+
+/** True only if `m.signature` is a valid signature by `signPublicKey`. Never throws. */
+export async function verifyMessage(signPublicKey, m) {
+  try {
+    if (!signPublicKey || typeof m.signature !== 'string' || !m.signature) return false
+    const data = m.deletedForEveryone ? tombstoneSigningInput(m) : messageSigningInput(m)
+    return await subtle.verify(ECDSA_SIGN, await importVerifyKey(signPublicKey), fromB64(m.signature), data)
+  } catch {
+    return false
+  }
 }
 
 // ---- chat keys ----
@@ -80,6 +160,15 @@ export async function deriveChatKey(myPrivateKey, theirPublicKeyB64) {
 export function clearKeyCache() {
   chatKeyCache.clear()
   plainCache.clear()
+  verifyKeyCache.clear()
+}
+
+// Only these types may be turned into a blob: URL. Anything else (e.g. text/html or
+// image/svg+xml sent by a malicious peer) could run script in our origin when opened.
+const SAFE_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif', 'image/heic', 'image/heif'])
+export function safeImageType(type) {
+  const t = String(type || '').toLowerCase().trim()
+  return SAFE_IMAGE_TYPES.has(t) ? t : 'image/jpeg'
 }
 
 // ---- text ----
@@ -118,7 +207,7 @@ export async function encryptFile(key, file, chatKey) {
 export async function decryptFile(key, buffer, chatKey, mime = 'image/jpeg') {
   const bytes = new Uint8Array(buffer)
   const pt = await subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(0, 12), additionalData: enc.encode(chatKey) }, key, bytes.subarray(12))
-  return new Blob([pt], { type: mime })
+  return new Blob([pt], { type: safeImageType(mime) })
 }
 
 // ---- safety number (verify keys in person) ----

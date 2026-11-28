@@ -1,11 +1,12 @@
 // Zinprex API Client - native fetch wrapper
-// Data API calls authenticate with the project API key (x-api-key).
+// Data API calls authenticate with the project API key (x-api-key), read from the
+// build env. Use a key with ONLY data:read + data:write scopes: it ships in the bundle.
+// Never log the key or any token.
 const BASE_URL = (import.meta.env.VITE_ZINPREX_BASE_URL || 'https://api.zinprex.com/v1').replace(/\/$/, '')
 const API_KEY = import.meta.env.VITE_ZINPREX_API_KEY
 const DATABASE_ID = import.meta.env.VITE_ZINPREX_DATABASE_ID
 const PROJECT_ID = import.meta.env.VITE_ZINPREX_PROJECT_ID
 const BUCKET_ID = import.meta.env.VITE_ZINPREX_STORAGE_BUCKET_ID
-export const WS_URL = import.meta.env.VITE_ZINPREX_WS_URL || 'wss://api.zinprex.com/realtime'
 
 export const isConfigured = Boolean(API_KEY && DATABASE_ID)
 
@@ -27,32 +28,45 @@ export function getChatKey(a, b) {
   return [a, b].sort().join(':')
 }
 
+// ===== Untrusted-input helpers =====
+// Every row and realtime event is treated as hostile (the API key is public), so
+// values are type-checked and length-limited before they reach the UI. React escapes
+// text, and nothing here is ever rendered as HTML.
+const str = (v, max = 500) => (typeof v === 'string' ? v.slice(0, max) : '')
+const keyStr = (v) => (typeof v === 'string' && /^[A-Za-z0-9+/=]{40,400}$/.test(v) ? v : null)
+const httpsUrl = (v) => {
+  if (typeof v !== 'string' || v.length > 2048) return ''
+  try { return new URL(v).protocol === 'https:' ? v : '' } catch { return '' }
+}
+export const isValidId = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v)
+
 export function normalizeProfile(row) {
-  if (!row) return null
+  if (!row || !isValidId(row.id)) return null
+  const email = str(row.email, 254)
   return {
     userId: row.id,
-    email: row.email || '',
-    displayName: row.display_name || row.email || 'Unknown',
-    bio: row.bio || '',
-    avatarUrl: row.avatar_url || '',
-    publicKey: row.public_key || null,
+    email,
+    displayName: str(row.display_name, 60).trim() || email || 'Unknown',
+    bio: str(row.bio, 300),
+    avatarUrl: httpsUrl(row.avatar_url),
+    publicKey: keyStr(row.public_key),
+    signPublicKey: keyStr(row.sign_public_key),
   }
 }
 
 export function normalizeMessage(row) {
-  if (!row) return null
-  // Already normalized (e.g. coming from realtime payload we built)
-  if (row.senderId) return row
+  if (!row || !isValidId(row.id) || !isValidId(row.sender_id) || !isValidId(row.recipient_id)) return null
   return {
     id: row.id,
-    chatKey: row.chat_key || getChatKey(row.sender_id, row.recipient_id),
+    chatKey: getChatKey(row.sender_id, row.recipient_id),
     senderId: row.sender_id,
     recipientId: row.recipient_id,
-    content: row.content || '',
-    type: row.type || 'text',
-    mediaUrl: row.media_url || null,
-    createdAt: toMs(row.created_at) || Date.now(),
+    content: str(row.content, 200000),
+    type: row.type === 'image' ? 'image' : 'text',
+    mediaUrl: httpsUrl(row.media_url) || null,
+    createdAt: toMs(row.created_at),
     readAt: toMs(row.read_at),
+    signature: str(row.signature, 200),
     deletedForSender: !!row.deleted_for_sender,
     deletedForRecipient: !!row.deleted_for_recipient,
     deletedForEveryone: !!row.deleted_for_everyone,
@@ -65,7 +79,7 @@ function errorMessage(data, status) {
     return 'Backend tables are missing. Create them in the Zinprex console using db/schema.sql.'
   }
   if (/column .*(does not exist|not found)|unknown column/i.test(m)) {
-    return 'Database needs an update: run db/migrations/002_e2ee.sql in the Zinprex console.'
+    return 'Database needs an update: run "npm run db:migrate -- --apply" (see README).'
   }
   return data?.message || data?.error || `Request failed (${status})`
 }
@@ -147,6 +161,13 @@ class ZinprexAPI {
     })
   }
 
+  refreshSession(refreshToken) {
+    return this.request(`${DB}/auth/refresh`, {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken }),
+    })
+  }
+
   verifyOtp(email, otp) {
     return this.request(`${DB}/auth/verify-otp`, {
       method: 'POST',
@@ -188,6 +209,8 @@ class ZinprexAPI {
       public_key: identity.publicKey,
       enc_private_key: identity.encPrivateKey,
       key_salt: identity.keySalt,
+      sign_public_key: identity.signPublicKey,
+      enc_sign_private_key: identity.encSignPrivateKey,
     }
     return this.insertRow('profiles', row).then(() => row)
   }
@@ -197,6 +220,16 @@ class ZinprexAPI {
       public_key: identity.publicKey,
       enc_private_key: identity.encPrivateKey,
       key_salt: identity.keySalt,
+      sign_public_key: identity.signPublicKey,
+      enc_sign_private_key: identity.encSignPrivateKey,
+      updated_at: new Date().toISOString(),
+    })
+  }
+
+  setSigningKey(userId, { signPublicKey, encSignPrivateKey }) {
+    return this.updateRow('profiles', userId, {
+      sign_public_key: signPublicKey,
+      enc_sign_private_key: encSignPrivateKey,
       updated_at: new Date().toISOString(),
     })
   }
@@ -221,10 +254,10 @@ class ZinprexAPI {
       'SELECT contact_user_id, last_message_at, last_message FROM contacts WHERE user_id = $1 ORDER BY last_message_at DESC NULLS LAST LIMIT 200',
       [userId]
     )
-    return rows.map((r) => ({
+    return rows.filter((r) => isValidId(r.contact_user_id)).map((r) => ({
       contactUserId: r.contact_user_id,
       lastMessageAt: toMs(r.last_message_at),
-      lastMessage: r.last_message || '',
+      lastMessage: str(r.last_message, 1000),
     }))
   }
 
@@ -248,10 +281,16 @@ class ZinprexAPI {
       'SELECT * FROM messages WHERE chat_key = $1 ORDER BY created_at DESC LIMIT $2',
       [chatKey, limit]
     )
-    return rows.map(normalizeMessage).reverse()
+    return rows.map(normalizeMessage).filter(Boolean).reverse()
   }
 
-  buildMessageRow({ id, senderId, recipientId, content, type = 'text', mediaUrl = null }) {
+  async getMessage(id) {
+    if (!isValidId(id)) return null
+    return normalizeMessage(await this.findRow('messages', id))
+  }
+
+  /** `createdAt` (ms) is chosen by the sender and covered by the signature. */
+  buildMessageRow({ id, senderId, recipientId, content, type = 'text', mediaUrl = null, createdAt, signature }) {
     return {
       id,
       chat_key: getChatKey(senderId, recipientId),
@@ -260,13 +299,14 @@ class ZinprexAPI {
       content,
       type,
       media_url: mediaUrl,
+      created_at: new Date(createdAt).toISOString(),
+      signature,
     }
   }
 
   async sendMessageRow(row) {
-    const res = await this.insertRow('messages', row)
-    const saved = res?.data && !Array.isArray(res.data) ? res.data : res?.row || row
-    return normalizeMessage({ ...row, ...saved, created_at: saved.created_at || new Date().toISOString() })
+    await this.insertRow('messages', row)
+    return normalizeMessage(row)
   }
 
   markRead(messageId) {
@@ -278,8 +318,9 @@ class ZinprexAPI {
     return this.updateRow('messages', message.id, { [field]: true })
   }
 
-  deleteMessageForEveryone(messageId) {
-    return this.updateRow('messages', messageId, { deleted_for_everyone: true, content: '', media_url: null })
+  /** `signature` is the sender's tombstone signature (see crypto.signMessage). */
+  deleteMessageForEveryone(messageId, signature) {
+    return this.updateRow('messages', messageId, { deleted_for_everyone: true, content: '', media_url: null, signature })
   }
 
   // ===== BLOCKS =====
@@ -293,7 +334,7 @@ class ZinprexAPI {
 
   async getBlockedUsers(userId) {
     const rows = await this.select('SELECT blocked_id FROM blocks WHERE blocker_id = $1 LIMIT 500', [userId])
-    return rows.map((r) => r.blocked_id)
+    return rows.map((r) => r.blocked_id).filter(isValidId)
   }
 
   async isBlockedEitherWay(a, b) {

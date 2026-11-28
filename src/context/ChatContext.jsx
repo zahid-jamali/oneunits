@@ -1,6 +1,8 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react'
-import { api, WS_URL, isConfigured, getChatKey, normalizeMessage } from '../services/api'
-import { deriveChatKey, encryptText, decryptText, encryptFile, isEncrypted } from '../services/crypto'
+import { api, isConfigured, isValidId, getChatKey, normalizeMessage } from '../services/api'
+import { deriveChatKey, encryptText, decryptText, encryptFile, isEncrypted, signMessage, verifyMessage } from '../services/crypto'
+import { startRealtime } from '../services/realtime'
+import { getAccessToken } from '../services/session'
 import {
   saveProfile, getProfile as getCachedProfile, getAllProfiles,
   saveContact, getContacts as getCachedContacts, deleteContact as deleteCachedContact,
@@ -25,8 +27,6 @@ export function ChatProvider({ children }) {
   const [wsConnected, setWsConnected] = useState(false)
   const [outboxCount, setOutboxCount] = useState(0)
 
-  const wsRef = useRef(null)
-  const reconnectRef = useRef(null)
   const listenersRef = useRef(new Set())
   const profilesRef = useRef({})
   const flushingRef = useRef(false)
@@ -88,40 +88,58 @@ export function ChatProvider({ children }) {
   const getChatCrypto = useCallback(async (otherId) => {
     if (!keys?.privateKey) return { error: 'Encryption keys not loaded. Please sign in again.' }
     const profile = await loadProfile(otherId)
-    if (!profile?.publicKey) return { error: "This user hasn't set up encryption yet (they need to sign in once on the new version)." }
+    if (!profile?.publicKey || !profile.signPublicKey) {
+      return { error: "This user hasn't set up encryption yet (they need to sign in once on the new version)." }
+    }
+    // Pin both the encryption and the signing key (trust on first use)
+    const fingerprint = `${profile.publicKey}|${profile.signPublicKey}`
     const pinned = await getSetting(`pin:${otherId}`)
-    if (!pinned) {
-      await saveSetting(`pin:${otherId}`, profile.publicKey)
-    } else if (pinned !== profile.publicKey) {
+    if (!pinned || pinned === profile.publicKey) {
+      // First contact, or a pin from before signing keys existed: (re)pin both keys
+      await saveSetting(`pin:${otherId}`, fingerprint)
+    } else if (pinned !== fingerprint) {
       return { error: "This contact's security key changed. Verify with them before continuing.", keyChanged: true }
     }
-    return { key: await deriveChatKey(keys.privateKey, profile.publicKey) }
+    return { key: await deriveChatKey(keys.privateKey, profile.publicKey), signPublicKey: profile.signPublicKey }
   }, [keys, loadProfile])
 
   const trustNewKey = useCallback(async (otherId) => {
     const profile = await loadProfile(otherId, { force: true })
-    if (profile?.publicKey) await saveSetting(`pin:${otherId}`, profile.publicKey)
+    if (profile?.publicKey && profile.signPublicKey) {
+      await saveSetting(`pin:${otherId}`, `${profile.publicKey}|${profile.signPublicKey}`)
+    }
   }, [loadProfile])
 
-  /** Decrypts message rows for display. Never throws; failures are flagged per message. */
+  /**
+   * Verifies and decrypts message rows for display. Never throws.
+   * A row is silently dropped unless it belongs to this chat (me <-> otherId) and carries
+   * a valid signature by its sender's pinned signing key.
+   */
   const decryptMessages = useCallback(async (otherId, list) => {
     const chatKey = getChatKey(userId, otherId)
-    const { key, error } = await getChatCrypto(otherId)
-    return Promise.all(list.map(async (m) => {
+    const { key, signPublicKey } = await getChatCrypto(otherId)
+    if (!key) return [] // nothing can be verified: the chat shows the key/setup banner instead
+    const signerFor = (m) => (m.senderId === userId ? keys?.signPublicKey : signPublicKey)
+    const checked = await Promise.all(list.map(async (m) => {
+      if (!m || m.chatKey !== chatKey || !m.createdAt) return null
+      const ours = (m.senderId === userId && m.recipientId === otherId) || (m.senderId === otherId && m.recipientId === userId)
+      if (!ours) return null
+      if (!(await verifyMessage(signerFor(m), m))) return null
       if (m.deletedForEveryone) return { ...m, text: '' }
-      if (!isEncrypted(m.content)) return { ...m, text: m.content, unencrypted: !!m.content }
-      if (!key) return { ...m, text: '', decryptError: error }
+      if (!isEncrypted(m.content)) return null // every genuine message is encrypted
       try {
         return { ...m, text: await decryptText(key, m.content, chatKey) }
       } catch {
         return { ...m, text: '', decryptError: "Can't decrypt this message" }
       }
     }))
-  }, [userId, getChatCrypto])
+    return checked.filter(Boolean)
+  }, [userId, keys, getChatCrypto])
 
   // ---- Contacts ----
   const decryptPreviews = useCallback(async (list) => Promise.all(list.map(async (c) => {
-    if (!isEncrypted(c.lastMessage)) return c
+    // Genuine previews are always encrypted; never show plain text someone wrote into the row
+    if (!isEncrypted(c.lastMessage)) return { ...c, lastMessage: '' }
     try {
       const { key } = await getChatCrypto(c.contactUserId)
       if (!key) return { ...c, lastMessage: '🔒 Encrypted message' }
@@ -150,9 +168,15 @@ export function ChatProvider({ children }) {
   }, [userId, loadProfile, decryptPreviews])
 
   // ---- Sending (online or queued in the IndexedDB outbox) ----
-  const notify = useCallback((recipientId, event, payload) => {
-    api.broadcast(`user:${recipientId}`, event, payload).catch(() => {})
+  // Realtime notifications carry ONLY a message id. The recipient fetches the row
+  // itself and verifies it; no ciphertext or metadata goes over the broadcast.
+  const notify = useCallback((recipientId, event, messageId) => {
+    if (!isValidId(recipientId) || !isValidId(messageId)) return
+    api.broadcast(`user:${recipientId}`, event, { messageId }).catch(() => {})
   }, [])
+
+  /** Tells the other side that a message changed (read receipt, deletion). */
+  const notifyUpdate = useCallback((recipientId, messageId) => notify(recipientId, 'message:update', messageId), [notify])
 
   const deliver = useCallback(async (row, preview) => {
     const saved = await api.sendMessageRow(row)
@@ -160,7 +184,7 @@ export function ChatProvider({ children }) {
       api.touchContact(row.sender_id, row.recipient_id, preview),
       api.touchContact(row.recipient_id, row.sender_id, preview),
     ])
-    notify(row.recipient_id, 'message', saved)
+    notify(row.recipient_id, 'message:new', row.id)
     return saved
   }, [notify])
 
@@ -199,20 +223,22 @@ export function ChatProvider({ children }) {
     const chatKey = getChatKey(userId, otherId)
     const { key, error } = await getChatCrypto(otherId)
     if (!key) throw new Error(error)
+    if (!keys?.signPrivateKey) throw new Error('Signing key not loaded. Please sign in again.')
 
-    let row
+    let msg
     let previewText
+    const base = { id, chatKey, senderId: userId, recipientId: otherId, createdAt: Date.now() }
     if (draft.file) {
       const blob = await encryptFile(key, draft.file, chatKey)
       const mediaUrl = (await api.uploadFile(blob, `chat/${chatKey.replace(':', '_')}`, 'image.bin')).toString()
-      row = api.buildMessageRow({ id, senderId: userId, recipientId: otherId, type: 'image', mediaUrl,
-        content: await encryptText(key, draft.file.type || 'image/jpeg', chatKey) })
+      msg = { ...base, type: 'image', mediaUrl, content: await encryptText(key, draft.file.type || 'image/jpeg', chatKey) }
       previewText = '📷 Photo'
     } else {
-      row = api.buildMessageRow({ id, senderId: userId, recipientId: otherId, type: 'text',
-        content: await encryptText(key, draft.text, chatKey) })
+      msg = { ...base, type: 'text', mediaUrl: null, content: await encryptText(key, draft.text, chatKey) }
       previewText = draft.text
     }
+    // Signed over ciphertext + ids + timestamp; the recipient drops anything that fails
+    const row = api.buildMessageRow({ ...msg, signature: await signMessage(keys.signPrivateKey, msg) })
     const preview = await encryptText(key, previewText.slice(0, 80), chatKey)
 
     try {
@@ -223,9 +249,17 @@ export function ChatProvider({ children }) {
       if (!isNetworkError(e) || draft.file) throw e
       await addToOutbox({ id, chatKey, row, preview })
       refreshOutboxCount()
-      return { message: normalizeMessage({ ...row, created_at: new Date().toISOString() }), queued: true }
+      return { message: normalizeMessage(row), queued: true }
     }
-  }, [userId, getChatCrypto, deliver, refreshContacts, refreshOutboxCount])
+  }, [userId, keys, getChatCrypto, deliver, refreshContacts, refreshOutboxCount])
+
+  /** Deletes one of MY messages for both sides. The tombstone is signed so it can be verified. */
+  const deleteForEveryone = useCallback(async (message) => {
+    if (message.senderId !== userId || !keys?.signPrivateKey) throw new Error('You can only delete your own messages')
+    const signature = await signMessage(keys.signPrivateKey, message, { tombstone: true })
+    await api.deleteMessageForEveryone(message.id, signature)
+    notifyUpdate(message.recipientId, message.id)
+  }, [userId, keys, notifyUpdate])
 
   // ---- Session lifecycle: polling, realtime, outbox ----
   useEffect(() => {
@@ -237,7 +271,6 @@ export function ChatProvider({ children }) {
     }
 
     let stopped = false
-    let attempt = 0
 
     getAllProfiles().then(rememberProfiles).catch(() => {})
     refreshContacts()
@@ -248,52 +281,35 @@ export function ChatProvider({ children }) {
     window.addEventListener('online', onOnline)
     document.addEventListener('visibilitychange', onVisible)
 
-    const connect = () => {
-      if (stopped) return
-      let socket
-      try {
-        socket = new WebSocket(`${WS_URL}?apiKey=${encodeURIComponent(import.meta.env.VITE_ZINPREX_API_KEY)}`)
-      } catch {
-        return
+    // Realtime events on our own user:<id> channel carry only a message id. The row is
+    // fetched and must involve us; its signature is verified before it is displayed.
+    const handleEvent = async ({ event, payload }) => {
+      const messageId = payload?.messageId
+      if ((event !== 'message:new' && event !== 'message:update') || !isValidId(messageId)) return
+      let msg
+      try { msg = await api.getMessage(messageId) } catch { return }
+      if (stopped || !msg || (msg.recipientId !== userId && msg.senderId !== userId)) return
+      if (event === 'message:new') {
+        if (msg.recipientId !== userId) return
+        refreshContacts()
+        emit('message', msg)
+      } else {
+        emit('update', { chatKey: msg.chatKey })
       }
-      wsRef.current = socket
-      socket.onopen = () => {
-        attempt = 0
-        setWsConnected(true)
-        socket.send(JSON.stringify({ action: 'subscribe', channel: `user:${userId}` }))
-      }
-      socket.onmessage = (evt) => {
-        try {
-          const data = JSON.parse(evt.data)
-          const event = data.event || data.type
-          let payload = data.payload ?? data.data
-          if (!event || !payload) return
-          if (event === 'message') {
-            payload = normalizeMessage(payload)
-            refreshContacts()
-          }
-          emit(event, payload)
-        } catch { /* ignore non-JSON frames */ }
-      }
-      socket.onclose = () => {
-        setWsConnected(false)
-        if (stopped) return
-        attempt += 1
-        reconnectRef.current = setTimeout(connect, Math.min(60000, 3000 * attempt))
-      }
-      socket.onerror = () => socket.close()
     }
-    connect()
+    const stopRealtime = startRealtime({
+      userId,
+      getToken: getAccessToken,
+      onEvent: handleEvent,
+      onStatus: setWsConnected,
+    })
 
     return () => {
       stopped = true
       clearInterval(poll)
       window.removeEventListener('online', onOnline)
       document.removeEventListener('visibilitychange', onVisible)
-      clearTimeout(reconnectRef.current)
-      wsRef.current?.close()
-      wsRef.current = null
-      setWsConnected(false)
+      stopRealtime()
     }
   }, [userId, refreshContacts, rememberProfiles, emit, flushOutbox])
 
@@ -377,11 +393,11 @@ export function ChatProvider({ children }) {
 
   const value = useMemo(() => ({
     contacts, contactsError, profiles, online, wsConnected, outboxCount,
-    refreshContacts, loadProfile, findUserByEmail, sendMessage, flushOutbox, notify,
+    refreshContacts, loadProfile, findUserByEmail, sendMessage, flushOutbox, notifyUpdate, deleteForEveryone,
     getChatCrypto, trustNewKey, decryptMessages,
     blockUser, unblockUser, clearChat, deleteChatForMe, uploadAvatar, addListener,
   }), [contacts, contactsError, profiles, online, wsConnected, outboxCount, refreshContacts, loadProfile,
-    findUserByEmail, sendMessage, flushOutbox, notify, getChatCrypto, trustNewKey, decryptMessages,
+    findUserByEmail, sendMessage, flushOutbox, notifyUpdate, deleteForEveryone, getChatCrypto, trustNewKey, decryptMessages,
     blockUser, unblockUser, clearChat, deleteChatForMe, uploadAvatar, addListener])
 
   return <ChatContext.Provider value={value}>{children}</ChatContext.Provider>

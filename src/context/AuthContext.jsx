@@ -1,13 +1,15 @@
 import { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react'
 import { api, normalizeProfile } from '../services/api'
-import { createIdentity, unlockIdentity, clearKeyCache } from '../services/crypto'
+import { createIdentity, createSigningKey, unlockIdentity, clearKeyCache } from '../services/crypto'
 import { saveAuth, getAuth, saveProfile, getProfile, clearChatData } from '../services/db'
+import { readSession, setSession, clearSession, getAccessToken, onSessionExpired } from '../services/session'
 
 const AuthContext = createContext(null)
 
 /** Wipe everything chat-related from this device (IndexedDB + any old SW caches). */
 async function wipeLocalChatData() {
   clearKeyCache()
+  clearSession()
   await clearChatData().catch(() => {})
   if ('caches' in window) {
     const names = await caches.keys().catch(() => [])
@@ -17,7 +19,8 @@ async function wipeLocalChatData() {
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null)
-  const [keys, setKeys] = useState(null) // { privateKey: CryptoKey (non-extractable), publicKey: base64 }
+  // { privateKey, publicKey, signPrivateKey, signPublicKey } - private keys are non-extractable CryptoKeys
+  const [keys, setKeys] = useState(null)
   const [loading, setLoading] = useState(true)
   const [notice, setNotice] = useState(null)
 
@@ -27,7 +30,11 @@ export function AuthProvider({ children }) {
     ;(async () => {
       try {
         const stored = await getAuth()
-        if (stored?.user?.id && stored.keys?.privateKey) {
+        if (stored?.user?.id && stored.keys?.privateKey && stored.keys?.signPrivateKey && stored.refreshToken) {
+          setSession({ refreshToken: stored.refreshToken })
+          // Get a fresh access token in the background (kept in memory only). Works
+          // offline too: the realtime client retries once the network is back.
+          getAccessToken().catch(() => {})
           const cached = await getProfile(stored.user.id)
           if (!cancelled) {
             setKeys(stored.keys)
@@ -40,7 +47,7 @@ export function AuthProvider({ children }) {
             }
           }).catch(() => {})
         } else if (stored) {
-          // Old/incomplete session without encryption keys: require a fresh sign-in
+          // Old/incomplete session (no signing key or refresh token): require a fresh sign-in
           await wipeLocalChatData()
         }
       } catch (e) {
@@ -56,6 +63,9 @@ export function AuthProvider({ children }) {
   const establishSession = useCallback(async (res, password, displayName) => {
     if (!res?.user?.id) throw new Error(res?.message || 'Unexpected response from server')
 
+    const tokens = readSession(res)
+    if (!tokens.refreshToken) throw new Error('Unexpected response from server (no session)')
+
     let row = await api.getProfileRow(res.user.id)
     let local
     let resetKeys = false
@@ -70,8 +80,18 @@ export function AuthProvider({ children }) {
           publicKey: row.public_key,
           encPrivateKey: row.enc_private_key,
           keySalt: row.key_salt,
+          signPublicKey: row.sign_public_key,
+          encSignPrivateKey: row.enc_sign_private_key,
         })
-      } catch {
+        if (!local.signPrivateKey) {
+          // Account from before message signatures: add a signing key now
+          const signing = await createSigningKey(password, row.key_salt)
+          await api.setSigningKey(res.user.id, signing.server)
+          row = { ...row, sign_public_key: signing.server.signPublicKey }
+          local = { ...local, ...signing.local }
+        }
+      } catch (e) {
+        if (e?.status !== undefined) throw e // server error (e.g. migration missing), not a wrong password
         // Password was reset since the keys were made: old messages can't be decrypted
         resetKeys = true
       }
@@ -82,13 +102,15 @@ export function AuthProvider({ children }) {
     if (!local) {
       const identity = await createIdentity(password)
       await api.setIdentity(res.user.id, identity.server)
-      row = { ...row, public_key: identity.server.publicKey }
+      row = { ...row, public_key: identity.server.publicKey, sign_public_key: identity.server.signPublicKey }
       local = identity.local
     }
 
     const profile = normalizeProfile(row)
     const sessionUser = { id: res.user.id, email: res.user.email, isVerified: res.user.isVerified }
-    await saveAuth({ user: sessionUser, keys: local })
+    setSession(tokens)
+    // Refresh token persisted with the keys; the access token stays in memory only
+    await saveAuth({ user: sessionUser, keys: local, refreshToken: tokens.refreshToken })
     await saveProfile(profile)
     setKeys(local)
     setUser({ ...sessionUser, ...profile })
@@ -116,9 +138,17 @@ export function AuthProvider({ children }) {
 
   const verifyOtp = useCallback(async (email, otp) => {
     try {
-      await api.verifyOtp(email, otp)
+      const res = await api.verifyOtp(email, otp)
+      const tokens = readSession(res)
+      if (tokens.accessToken) setSession(tokens)
       const auth = await getAuth()
-      if (auth) await saveAuth({ ...auth, user: { ...auth.user, isVerified: true } })
+      if (auth) {
+        await saveAuth({
+          ...auth,
+          user: { ...auth.user, isVerified: true },
+          refreshToken: tokens.refreshToken || auth.refreshToken,
+        })
+      }
       setUser((u) => (u ? { ...u, isVerified: true } : u))
       return { success: true }
     } catch (e) {
@@ -161,6 +191,7 @@ export function AuthProvider({ children }) {
         bio: updates.bio,
         avatarUrl: updates.avatarUrl,
         publicKey: user.publicKey,
+        signPublicKey: user.signPublicKey,
       }
       await saveProfile(profile)
       setUser((u) => ({ ...u, ...profile }))
@@ -169,6 +200,18 @@ export function AuthProvider({ children }) {
       return { success: false, error: e.message }
     }
   }, [user])
+
+  // Refresh token rejected (expired/revoked): sign out and ask for a fresh login
+  useEffect(() => {
+    onSessionExpired(() => {
+      wipeLocalChatData().finally(() => {
+        setKeys(null)
+        setUser(null)
+        setNotice('Your session expired. Please sign in again.')
+      })
+    })
+    return () => onSessionExpired(null)
+  }, [])
 
   const value = useMemo(() => ({
     user,

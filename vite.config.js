@@ -2,24 +2,27 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
+import pkg from './package.json' with { type: 'json' }
+
 const sizes = [72, 96, 128, 144, 152, 192, 384, 512]
 
-// Content-Security-Policy for production builds: only our own scripts may run, and the
-// app may only talk to Zinprex (API, realtime, storage). Dev server is left alone
-// because Vite's HMR needs inline scripts.
+// Bump when the service worker must drop every older cache (old installs that may
+// still hold a stale index.html). Every cache this app creates starts with this prefix.
+const SW_CACHE_PREFIX = 'oneunit-v2'
+
+// Content-Security-Policy, written as a <meta> tag into the built index.html (the host
+// no longer sends a CSP header). frame-ancestors is ignored in a meta tag, so it is left
+// out. Not applied to the dev server because Vite injects inline scripts for HMR.
 const CSP = [
   "default-src 'self'",
-  "script-src 'self'",
+  "connect-src 'self' https://api.zinprex.com wss://api.zinprex.com",
+  "img-src 'self' data: blob: https:",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com",
-  "img-src 'self' data: blob: https:",
-  "connect-src 'self' https://api.zinprex.com wss://api.zinprex.com https://*.zinprex.com wss://*.zinprex.com https://*.r2.cloudflarestorage.com https://fonts.googleapis.com https://fonts.gstatic.com",
   "worker-src 'self'",
   "manifest-src 'self'",
   "object-src 'none'",
   "base-uri 'self'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
 ].join('; ')
 
 const cspPlugin = {
@@ -31,10 +34,31 @@ const cspPlugin = {
   },
 }
 
+// Imported by the generated service worker: on activate, delete every cache that does
+// not belong to the current version (old precaches, old runtime caches, old index.html).
+const swCleanupPlugin = {
+  name: 'sw-cleanup',
+  apply: 'build',
+  generateBundle() {
+    this.emitFile({
+      type: 'asset',
+      fileName: 'sw-cleanup.js',
+      source: `// ${SW_CACHE_PREFIX}
+self.addEventListener('activate', (event) => {
+  event.waitUntil(caches.keys().then((names) => Promise.all(
+    names.filter((n) => !n.startsWith('${SW_CACHE_PREFIX}-')).map((n) => caches.delete(n))
+  )))
+})
+`,
+    })
+  },
+}
+
 export default defineConfig({
   plugins: [
     react(),
     cspPlugin,
+    swCleanupPlugin,
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.ico', 'favicon.png', 'apple-touch-icon.png', 'brand/*.png'],
@@ -69,19 +93,41 @@ export default defineConfig({
       workbox: {
         // App shell only. API responses (chats) are deliberately NOT cached by the
         // service worker: they live encrypted in IndexedDB and are wiped on logout.
+        cacheId: SW_CACHE_PREFIX,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
-        navigateFallback: '/index.html',
+        skipWaiting: true,
+        clientsClaim: true,
         cleanupOutdatedCaches: true,
+        importScripts: ['sw-cleanup.js'],
+        // Navigations are network-first: never answer them from the precache first,
+        // otherwise an old install keeps showing a stale index.html.
+        navigateFallback: null,
+        directoryIndex: null,
         runtimeCaching: [
+          {
+            urlPattern: ({ request }) => request.mode === 'navigate',
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: `${SW_CACHE_PREFIX}-pages`,
+              networkTimeoutSeconds: 4,
+              matchOptions: { ignoreSearch: true },
+              expiration: { maxEntries: 5 },
+              // Offline and never visited this URL: use this version's precached shell
+              precacheFallback: { fallbackURL: '/index.html' },
+            },
+          },
           {
             urlPattern: /^https:\/\/fonts\.(googleapis|gstatic)\.com\/.*/i,
             handler: 'StaleWhileRevalidate',
-            options: { cacheName: 'fonts', expiration: { maxEntries: 20, maxAgeSeconds: 60 * 60 * 24 * 365 } },
+            options: { cacheName: `${SW_CACHE_PREFIX}-fonts`, expiration: { maxEntries: 20, maxAgeSeconds: 60 * 60 * 24 * 365 } },
           },
         ],
       },
     }),
   ],
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+  },
   server: {
     port: 3000,
     host: true,

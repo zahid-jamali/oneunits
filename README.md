@@ -220,6 +220,7 @@ npm run dev      # Start dev server
 npm run build    # Production build
 npm run preview  # Preview production build
 npm run lint     # Run ESLint
+npm run db:migrate  # Dry-run / apply db/migrations (needs ZINPREX_SCHEMA_KEY)
 ```
 
 ## License
@@ -232,9 +233,36 @@ The API key cannot create tables, so create them in the Zinprex console: open th
 (or Table Designer) and run [`db/schema.sql`](db/schema.sql).
 
 Notes:
-- Realtime WebSocket (`/realtime`) currently returns 404, so the app syncs messages by polling
-  (every 3 s inside a chat, every 10 s for the chat list). It switches to realtime automatically if the socket connects.
+- Realtime: `src/services/realtime.js` connects to `wss://api.zinprex.com/v1/databases/<db>/realtime`
+  (no key in the URL), authenticates with the signed-in user's access token, then subscribes to its own
+  `user:<id>` channel. Notifications carry only `{ messageId }`; the recipient fetches and verifies the row.
+  Polling (3 s in a chat, 10 s for the list) stays on as a fallback and slows to 15 s while realtime is up.
 - Images use the storage bucket's `publicUrl`; make the bucket public or images in chat won't display.
+
+## API key and sessions
+
+- The frontend key comes from `VITE_ZINPREX_API_KEY` and ships in the bundle, so anyone can read it.
+  Create it with ONLY the `data:read` and `data:write` scopes (never `databases:connect` or `schema:write`).
+  If uploads fail with an insufficient-scope error, add the storage scope Zinprex names in that error.
+- After login the access token is kept in memory only; the refresh token is stored in IndexedDB and wiped on
+  logout. Neither the key nor tokens are ever logged.
+- Because the key is public, every message is signed by its sender (ECDSA P-256 over ciphertext, ids and
+  timestamp). Rows that fail verification are dropped silently. Profile, contact and block rows and realtime
+  events are validated as untrusted input and only rendered as text.
+
+## Database migrations
+
+Schema changes live in `db/migrations/NNNN_name.sql` (no BEGIN/COMMIT, DO blocks, GRANT or SET) and are applied
+through the Zinprex migrations API with a separate `schema:write` key that is never bundled:
+
+```bash
+echo "ZINPREX_SCHEMA_KEY=zx_live_..." > .env.migrate   # gitignored
+npm run db:migrate                # dry run (?dryRun=true) for every pending file
+npm run db:migrate -- --apply     # dry run, then apply in order
+```
+
+`0003_message_signatures.sql` must be applied before deploying this version: it adds
+`profiles.sign_public_key`, `profiles.enc_sign_private_key` and `messages.signature`.
 
 ## Update: end-to-end encryption (run once)
 

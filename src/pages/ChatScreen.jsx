@@ -21,7 +21,7 @@ export default function ChatScreen() {
   const navigate = useNavigate()
   const { openFilePicker } = usePrivacy()
   const {
-    profiles, loadProfile, sendMessage, notify, addListener, blockUser, unblockUser, clearChat,
+    profiles, loadProfile, sendMessage, notifyUpdate, deleteForEveryone, addListener, blockUser, unblockUser, clearChat,
     online, wsConnected, decryptMessages, getChatCrypto, trustNewKey,
   } = useChat()
 
@@ -59,8 +59,8 @@ export default function ChatScreen() {
     if (!unread.length || document.hidden) return
     unread.forEach((m) => markingRef.current.add(m.id))
     await Promise.all(unread.map((m) => api.markRead(m.id).catch(() => {})))
-    notify(otherId, 'update', { chatKey })
-  }, [me, otherId, chatKey, notify])
+    notifyUpdate(otherId, unread[unread.length - 1].id)
+  }, [me, otherId, notifyUpdate])
 
   // ---- Load from server (only re-render / re-cache when something changed) ----
   const fetchMessages = useCallback(async ({ force = false } = {}) => {
@@ -74,13 +74,12 @@ export default function ChatScreen() {
         setRaw(list)
         replaceChatMessages(chatKey, list).catch(() => {}) // stored encrypted at rest
       }
-      markIncomingRead(list)
     } catch (e) {
       if (navigator.onLine) setLoadError(e.message)
     } finally {
       setLoading(false)
     }
-  }, [chatKey, markIncomingRead])
+  }, [chatKey])
 
   useEffect(() => {
     let cancelled = false
@@ -106,12 +105,17 @@ export default function ChatScreen() {
     return () => { cancelled = true }
   }, [chatKey, me, otherId, loadProfile, fetchMessages, checkCrypto])
 
-  // Decrypt whenever the raw list or keys change
+  // Verify + decrypt whenever the raw list or keys change. Only verified messages are
+  // shown and get read receipts; rows that fail verification are dropped silently.
   useEffect(() => {
     let cancelled = false
-    decryptMessages(otherId, raw).then((list) => { if (!cancelled) setMessages(list) })
+    decryptMessages(otherId, raw).then((list) => {
+      if (cancelled) return
+      setMessages(list)
+      markIncomingRead(list)
+    })
     return () => { cancelled = true }
-  }, [raw, otherId, decryptMessages, cryptoState.ok])
+  }, [raw, otherId, decryptMessages, markIncomingRead, cryptoState.ok])
 
   // ---- Polling fallback ----
   useEffect(() => {
@@ -129,14 +133,13 @@ export default function ChatScreen() {
     if (payload?.chatKey !== chatKey) return
     if (event === 'message') {
       setRaw((prev) => (prev.some((m) => m.id === payload.id) ? prev : [...prev, payload]))
-      markIncomingRead([payload])
     } else if (event === 'outbox-sent') {
       setPending((p) => p.filter((x) => x.id !== payload.message.id))
       fetchMessages({ force: true })
     } else if (event === 'update' || event === 'cleared') {
       fetchMessages({ force: true })
     }
-  }), [addListener, chatKey, fetchMessages, markIncomingRead])
+  }), [addListener, chatKey, fetchMessages])
 
   // ---- Visible list ----
   const visible = [
@@ -203,8 +206,7 @@ export default function ChatScreen() {
     }
     try {
       if (forEveryone) {
-        await api.deleteMessageForEveryone(msg.id)
-        notify(otherId, 'update', { chatKey })
+        await deleteForEveryone(msg)
       } else {
         await api.deleteMessageForMe(msg, me)
       }
@@ -339,7 +341,6 @@ export default function ChatScreen() {
                     <p className="text-sm whitespace-pre-wrap break-words">{msg.text}</p>
                   )}
                   <div className={`flex items-center justify-end gap-1 mt-0.5 text-[10px] ${own ? 'text-paint-bg/70' : 'text-paint-textDim'}`}>
-                    {msg.unencrypted && <span title="Sent without encryption">⚠</span>}
                     <span>{new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                     {own && !msg.deletedForEveryone && (
                       msg.status === 'sending' ? <span>🕓</span>
