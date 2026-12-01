@@ -42,6 +42,7 @@ export function startRealtime({ userId, getToken, fallbackToken, onEvent, onStat
   let pingTimer = null
   let forceRefresh = false
   let useFallback = false
+  let lastSeen = 0 // time of the last frame from the server
   let fallbackFailures = 0
 
   let lastDetail = 'connecting'
@@ -131,6 +132,7 @@ export function startRealtime({ userId, getToken, fallbackToken, onEvent, onStat
     }
 
     ws.onmessage = (evt) => {
+      lastSeen = Date.now()
       let data
       try { data = JSON.parse(evt.data) } catch { return }
       if (!data || typeof data !== 'object') return
@@ -179,12 +181,37 @@ export function startRealtime({ userId, getToken, fallbackToken, onEvent, onStat
   const onOnline = () => { if (!socket) { attempt = 0; scheduleReconnect(0) } }
   window.addEventListener('online', onOnline)
 
+  // Phones freeze or kill the socket while the app is in the background (home button,
+  // screen off, app switch). When it comes back: reconnect at once instead of waiting
+  // out the backoff, or, if the socket still looks open, ping it to make sure it is alive.
+  let pongWaiter = null
+  const onVisible = () => {
+    if (stopped || typeof document === 'undefined' || document.hidden) return
+    const open = socket && socket.readyState === WebSocket.OPEN
+    if (!open) {
+      attempt = 0
+      scheduleReconnect(0)
+      return
+    }
+    const before = lastSeen
+    try { socket.send(JSON.stringify({ type: 'ping' })) } catch { /* handled below */ }
+    clearTimeout(pongWaiter)
+    pongWaiter = setTimeout(() => {
+      if (!stopped && lastSeen === before) { attempt = 0; connect() } // no pong: dead socket
+    }, 3000)
+  }
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+  window.addEventListener('pageshow', onVisible)
+
   connect()
 
   return function stop() {
     stopped = true
     clearTimeout(reconnectTimer)
+    clearTimeout(pongWaiter)
     window.removeEventListener('online', onOnline)
+    window.removeEventListener('pageshow', onVisible)
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
     cleanupSocket()
     setStatus(false, 'stopped')
   }
