@@ -43,6 +43,8 @@ export function startRealtime({ userId, getToken, fallbackToken, onEvent, onStat
   let forceRefresh = false
   let useFallback = false
   let lastSeen = 0 // time of the last frame from the server
+  let connects = 0 // sockets opened so far (shown in the status for diagnosis)
+  const online = () => (navigator.onLine ? 'online' : 'offline')
   let fallbackFailures = 0
 
   let lastDetail = 'connecting'
@@ -122,11 +124,16 @@ export function startRealtime({ userId, getToken, fallbackToken, onEvent, onStat
       setStatus(false, `socket error: ${String(e?.message || e).slice(0, 120)}`)
       return scheduleReconnect(backoff())
     }
-    setStatus(false, 'connecting')
+    connects += 1
+    const startedAt = Date.now()
+    let openedAt = 0
+    let wasLive = false
+    setStatus(false, `connecting (attempt ${connects})`)
     socket = ws
     const send = (msg) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg)) }
 
     ws.onopen = () => {
+      openedAt = Date.now()
       send({ type: 'auth', token, databaseId: DATABASE_ID })
       pingTimer = setInterval(() => send({ type: 'ping' }), PING_MS)
     }
@@ -146,6 +153,7 @@ export function startRealtime({ userId, getToken, fallbackToken, onEvent, onStat
             attempt = 0
             authFailures = 0
             fallbackFailures = 0
+            wasLive = true
             setStatus(true, useFallback ? 'live (project key)' : 'live')
           }
           return
@@ -169,7 +177,13 @@ export function startRealtime({ userId, getToken, fallbackToken, onEvent, onStat
       if (socket !== ws) return
       clearInterval(pingTimer)
       socket = null
-      setStatus(false, `closed ${e.code}${e.reason ? ` ${String(e.reason).slice(0, 60)}` : ''}`)
+      // Say whether the socket ever opened and how long it lived: "never opened" points at the
+      // network/proxy, "dropped after N s" at an idle timeout or the phone suspending the app.
+      const secs = (ms) => `${Math.round(ms / 1000)}s`
+      const how = !openedAt
+        ? `never opened (failed after ${secs(Date.now() - startedAt)})`
+        : `${wasLive ? 'was live' : 'opened, not live'}, dropped after ${secs(Date.now() - openedAt)}`
+      setStatus(false, `closed ${e.code}${e.reason ? ` ${String(e.reason).slice(0, 60)}` : ''}: ${how}; attempt ${connects}, ${online()}`)
       if (stopped) return
       if (e.code === 4001) return handleAuthFailure('4001')
       scheduleReconnect(backoff())

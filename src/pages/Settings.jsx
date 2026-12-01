@@ -142,7 +142,7 @@ export default function Settings() {
         <Section title="About">
           <div className="px-4 py-3">
             <p className="text-paint-text font-medium">oneUnits</p>
-            <p className="text-paint-textMuted text-sm">Version {__APP_VERSION__}</p>
+            <p className="text-paint-textMuted text-sm">Version {__APP_VERSION__} · build {__APP_BUILD__}</p>
           </div>
           <div className="px-4 py-3 border-t border-paint-border">
             <p className="text-paint-text font-medium">Realtime</p>

@@ -158,6 +158,8 @@ export default defineConfig({
   ],
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
+    // Shown in Settings so a device's running build can be compared with the deployed one
+    __APP_BUILD__: JSON.stringify(BUILD_ID),
   },
   server: {
     port: 3000,
