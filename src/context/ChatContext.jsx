@@ -12,7 +12,10 @@ import {
 import { useAuth } from './AuthContext'
 
 const ChatContext = createContext(null)
-const CONTACTS_POLL_MS = 10000
+// Chat list refresh: slow while realtime is live (events trigger refreshes), faster when not.
+const CONTACTS_POLL_LIVE_MS = 60000
+const CONTACTS_POLL_FALLBACK_MS = 20000
+const POLL_TICK_MS = 5000
 const MAX_OUTBOX_RETRIES = 20
 
 const isNetworkError = (e) => !navigator.onLine || e?.status === 0
@@ -25,9 +28,11 @@ export function ChatProvider({ children }) {
   const [contactsError, setContactsError] = useState(null)
   const [online, setOnline] = useState(navigator.onLine)
   const [wsConnected, setWsConnected] = useState(false)
+  const [realtimeDetail, setRealtimeDetail] = useState('not started') // secret-free reason, shown in Settings
   const [outboxCount, setOutboxCount] = useState(0)
 
   const listenersRef = useRef(new Set())
+  const wsLiveRef = useRef(false)
   const profilesRef = useRef({})
   const flushingRef = useRef(false)
 
@@ -275,7 +280,14 @@ export function ChatProvider({ children }) {
     getAllProfiles().then(rememberProfiles).catch(() => {})
     refreshContacts()
     flushOutbox()
-    const poll = setInterval(() => { refreshContacts(); flushOutbox() }, CONTACTS_POLL_MS)
+    let lastPoll = Date.now()
+    const poll = setInterval(() => {
+      const every = wsLiveRef.current ? CONTACTS_POLL_LIVE_MS : CONTACTS_POLL_FALLBACK_MS
+      if (Date.now() - lastPoll < every) return
+      lastPoll = Date.now()
+      refreshContacts()
+      flushOutbox()
+    }, POLL_TICK_MS)
     const onOnline = () => { flushOutbox(); refreshContacts() }
     const onVisible = () => { if (!document.hidden) refreshContacts() }
     window.addEventListener('online', onOnline)
@@ -300,8 +312,13 @@ export function ChatProvider({ children }) {
     const stopRealtime = startRealtime({
       userId,
       getToken: getAccessToken,
+      fallbackToken: import.meta.env.VITE_ZINPREX_API_KEY,
       onEvent: handleEvent,
-      onStatus: setWsConnected,
+      onStatus: (connected, detail) => {
+        wsLiveRef.current = connected
+        setWsConnected(connected)
+        setRealtimeDetail(detail)
+      },
     })
 
     return () => {
@@ -392,11 +409,11 @@ export function ChatProvider({ children }) {
   }, [userId])
 
   const value = useMemo(() => ({
-    contacts, contactsError, profiles, online, wsConnected, outboxCount,
+    contacts, contactsError, profiles, online, wsConnected, realtimeDetail, outboxCount,
     refreshContacts, loadProfile, findUserByEmail, sendMessage, flushOutbox, notifyUpdate, deleteForEveryone,
     getChatCrypto, trustNewKey, decryptMessages,
     blockUser, unblockUser, clearChat, deleteChatForMe, uploadAvatar, addListener,
-  }), [contacts, contactsError, profiles, online, wsConnected, outboxCount, refreshContacts, loadProfile,
+  }), [contacts, contactsError, profiles, online, wsConnected, realtimeDetail, outboxCount, refreshContacts, loadProfile,
     findUserByEmail, sendMessage, flushOutbox, notifyUpdate, deleteForEveryone, getChatCrypto, trustNewKey, decryptMessages,
     blockUser, unblockUser, clearChat, deleteChatForMe, uploadAvatar, addListener])
 

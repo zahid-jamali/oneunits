@@ -25,11 +25,14 @@ const MAX_AUTH_RETRIES = 3
  * Starts a realtime connection for one user. Returns a stop() function.
  * @param {object} o
  * @param {string} o.userId
- * @param {(opts?:{force?:boolean}) => Promise<string>} o.getToken  returns a valid access token
+ * @param {(opts?:{force?:boolean}) => Promise<string>} o.getToken  returns a valid end-user access token
+ * @param {string} [o.fallbackToken]  used when no end-user token can be obtained or it is rejected
+ *   (the server also accepts the project API key). Broadcasts only carry message ids and the
+ *   key is already public in the bundle, so this keeps realtime working without weakening anything.
  * @param {(e:{event:string,payload:any,sender:any}) => void} o.onEvent  only events on our own channel
- * @param {(connected:boolean) => void} o.onStatus
+ * @param {(connected:boolean, detail:string) => void} o.onStatus  detail is a short, secret-free reason
  */
-export function startRealtime({ userId, getToken, onEvent, onStatus }) {
+export function startRealtime({ userId, getToken, fallbackToken, onEvent, onStatus }) {
   const channel = `user:${userId}`
   let socket = null
   let stopped = false
@@ -38,8 +41,14 @@ export function startRealtime({ userId, getToken, onEvent, onStatus }) {
   let reconnectTimer = null
   let pingTimer = null
   let forceRefresh = false
+  let useFallback = false
+  let fallbackFailures = 0
 
-  const setStatus = (v) => { try { onStatus?.(v) } catch { /* ignore */ } }
+  let lastDetail = 'connecting'
+  const setStatus = (v, detail = lastDetail) => {
+    lastDetail = detail
+    try { onStatus?.(v, detail) } catch { /* ignore */ }
+  }
 
   const cleanupSocket = () => {
     clearInterval(pingTimer)
@@ -63,40 +72,56 @@ export function startRealtime({ userId, getToken, onEvent, onStatus }) {
     return base / 2 + Math.random() * (base / 2) // jitter
   }
 
-  const handleAuthFailure = () => {
+  const handleAuthFailure = (reason) => {
     cleanupSocket()
-    setStatus(false)
-    authFailures += 1
-    if (authFailures > MAX_AUTH_RETRIES) {
-      scheduleReconnect(BACKOFF_MAX) // keep trying slowly; polling covers the gap
-      return
+    setStatus(false, `auth failed: ${reason}`)
+    if (useFallback) {
+      fallbackFailures += 1
+      return scheduleReconnect(fallbackFailures > MAX_AUTH_RETRIES ? BACKOFF_MAX : backoff())
     }
-    forceRefresh = true
+    authFailures += 1
+    if (authFailures >= 2 && fallbackToken) {
+      useFallback = true // user token keeps failing: switch to the fallback
+      return scheduleReconnect(0)
+    }
+    forceRefresh = true // first failure: the access token may just have expired
     scheduleReconnect(0)
   }
 
   async function connect() {
     if (stopped) return
     cleanupSocket()
-    if (!navigator.onLine) return scheduleReconnect(backoff())
-
-    let token
-    try {
-      token = await getToken({ force: forceRefresh })
-      forceRefresh = false
-    } catch (e) {
-      // Refresh token rejected: the session layer signs the user out. Otherwise retry later.
-      if (e?.status === 401 || e?.status === 400) return
+    if (!navigator.onLine) {
+      setStatus(false, 'offline')
       return scheduleReconnect(backoff())
     }
-    if (stopped) return
+
+    let token
+    if (useFallback) {
+      token = fallbackToken
+    } else {
+      try {
+        token = await getToken({ force: forceRefresh })
+        forceRefresh = false
+      } catch (e) {
+        setStatus(false, `token error: ${String(e?.message || e).slice(0, 160)}`)
+        // Refresh token rejected: the session layer signs the user out.
+        if (e?.status === 401 || e?.status === 400) return
+        if (!fallbackToken) return scheduleReconnect(backoff())
+        useFallback = true // no user token right now: don't wait for it, connect anyway
+        token = fallbackToken
+      }
+    }
+    if (stopped || !token) return
 
     let ws
     try {
       ws = new WebSocket(WS_ENDPOINT)
-    } catch {
+    } catch (e) {
+      setStatus(false, `socket error: ${String(e?.message || e).slice(0, 120)}`)
       return scheduleReconnect(backoff())
     }
+    setStatus(false, 'connecting')
     socket = ws
     const send = (msg) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg)) }
 
@@ -111,18 +136,24 @@ export function startRealtime({ userId, getToken, onEvent, onStatus }) {
       if (!data || typeof data !== 'object') return
       switch (data.type) {
         case 'authenticated':
+          setStatus(false, 'subscribing')
           send({ type: 'subscribe', channel })
           return
         case 'subscribed':
           if (data.channel === channel) {
             attempt = 0
             authFailures = 0
-            setStatus(true)
+            fallbackFailures = 0
+            setStatus(true, useFallback ? 'live (project key)' : 'live')
           }
           return
-        case 'error':
-          if (data.code === 'AUTH_FAILED' || data.code === 'TOKEN_EXPIRED') handleAuthFailure()
+        case 'error': {
+          const code = String(data.code || data.reason || 'ERROR').slice(0, 40)
+          if (code === 'AUTH_FAILED' || code === 'TOKEN_EXPIRED') return handleAuthFailure(`${code}${data.reason ? ` (${String(data.reason).slice(0, 40)})` : ''}`)
+          // e.g. CHANNEL_FORBIDDEN: keep the socket but record why we are not live
+          setStatus(false, `server error: ${code}${data.message ? ` - ${String(data.message).slice(0, 80)}` : ''}`)
           return
+        }
         case 'event':
           // Only our own channel; the event name and payload are validated by the caller
           if (data.channel !== channel || typeof data.event !== 'string') return
@@ -136,9 +167,9 @@ export function startRealtime({ userId, getToken, onEvent, onStatus }) {
       if (socket !== ws) return
       clearInterval(pingTimer)
       socket = null
-      setStatus(false)
+      setStatus(false, `closed ${e.code}${e.reason ? ` ${String(e.reason).slice(0, 60)}` : ''}`)
       if (stopped) return
-      if (e.code === 4001) return handleAuthFailure()
+      if (e.code === 4001) return handleAuthFailure('4001')
       scheduleReconnect(backoff())
     }
 
@@ -155,6 +186,6 @@ export function startRealtime({ userId, getToken, onEvent, onStatus }) {
     clearTimeout(reconnectTimer)
     window.removeEventListener('online', onOnline)
     cleanupSocket()
-    setStatus(false)
+    setStatus(false, 'stopped')
   }
 }

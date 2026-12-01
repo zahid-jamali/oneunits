@@ -36,7 +36,7 @@ function Section({ title, danger, children }) {
 export default function Settings() {
   const navigate = useNavigate()
   const { user, logout } = useAuth()
-  const { unblockUser, loadProfile, profiles } = useChat()
+  const { unblockUser, loadProfile, profiles, wsConnected, realtimeDetail } = useChat()
   const { drawings } = usePaint()
   const { lock } = usePrivacy()
   const [blocked, setBlocked] = useState(null)
@@ -143,6 +143,12 @@ export default function Settings() {
           <div className="px-4 py-3">
             <p className="text-paint-text font-medium">oneUnits</p>
             <p className="text-paint-textMuted text-sm">Version {__APP_VERSION__}</p>
+          </div>
+          <div className="px-4 py-3 border-t border-paint-border">
+            <p className="text-paint-text font-medium">Realtime</p>
+            <p className={`text-sm break-words ${wsConnected ? 'text-paint-primary' : 'text-paint-textMuted'}`}>
+              {wsConnected ? 'Live' : `Not live: ${realtimeDetail}`}
+            </p>
           </div>
         </Section>
 

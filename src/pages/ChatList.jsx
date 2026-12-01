@@ -57,9 +57,11 @@ export default function ChatList() {
       <header className="bg-paint-surface border-b border-paint-border px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] flex items-center justify-between">
         <h1 className="text-xl font-bold text-paint-text">Chats</h1>
         <div className="flex items-center gap-1.5">
-          <span className={`w-2 h-2 rounded-full ${online ? 'bg-paint-primary' : 'bg-paint-textDim'}`} />
+          <span className={`w-2 h-2 rounded-full ${online && wsConnected ? 'bg-paint-primary' : online ? 'bg-yellow-400' : 'bg-paint-textDim'}`} />
           <span className="text-xs text-paint-textMuted" title={wsConnected ? 'Realtime connected' : 'Syncing every few seconds'}>
-            {online ? (outboxCount ? `Sending ${outboxCount}…` : 'Online') : `Offline${outboxCount ? ` · ${outboxCount} queued` : ''}`}
+            {online
+              ? (outboxCount ? `Sending ${outboxCount}…` : wsConnected ? 'Live' : 'Syncing')
+              : `Offline${outboxCount ? ` · ${outboxCount} queued` : ''}`}
           </span>
         </div>
       </header>

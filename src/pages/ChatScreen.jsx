@@ -9,8 +9,8 @@ import { getMessages as getCachedMessages, replaceChatMessages, getOutbox } from
 import Avatar from '../components/Avatar'
 import { SheetButton } from './ChatList'
 
-const POLL_FAST_MS = 3000 // realtime socket down
-const POLL_SLOW_MS = 15000 // safety net when realtime is up
+const POLL_FAST_MS = 5000 // realtime socket down
+const POLL_SLOW_MS = 30000 // safety net when realtime is up
 
 const signature = (list) => list.map((m) => `${m.id}${m.readAt ? 'r' : ''}${m.deletedForEveryone ? 'x' : ''}${m.deletedForSender ? 's' : ''}${m.deletedForRecipient ? 'd' : ''}`).join('|')
 

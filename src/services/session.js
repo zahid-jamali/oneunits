@@ -13,14 +13,25 @@ let onExpired = null
 
 const EARLY_REFRESH_MS = 60 * 1000
 
-/** Pulls the token fields out of a Zinprex auth response ({ session: {...} }). */
+/**
+ * Pulls the token fields out of a Zinprex auth response. Login/signup return
+ * { session: { accessToken, refreshToken, expiresIn } }; the refresh response is not
+ * documented, so the common wrappers (session, data, data.session, tokens) are accepted.
+ */
 export function readSession(res) {
-  const s = res?.session || res?.data?.session || res || {}
-  const access = s.accessToken || s.access_token || null
+  const candidates = [res?.session, res?.data?.session, res?.tokens, res?.data?.tokens, res?.data, res]
+  const s = candidates.find((c) => c && typeof c === 'object' && (c.accessToken || c.access_token || c.token)) ||
+    candidates.find((c) => c && typeof c === 'object' && (c.refreshToken || c.refresh_token)) || {}
+  const access = s.accessToken || s.access_token || s.token || null
   const refresh = s.refreshToken || s.refresh_token || null
   const expiresIn = Number(s.expiresIn ?? s.expires_in) || 3600
   return { accessToken: access, refreshToken: refresh, expiresIn }
 }
+
+// Field names only (never values), for a diagnostic message
+const shapeOf = (o) => (o && typeof o === 'object'
+  ? Object.keys(o).map((k) => (o[k] && typeof o[k] === 'object' && !Array.isArray(o[k]) ? `${k}{${Object.keys(o[k]).join(',')}}` : k)).join(', ')
+  : typeof o)
 
 export function setSession({ accessToken: access, refreshToken: refresh, expiresIn = 3600 }) {
   if (access) {
@@ -48,6 +59,8 @@ export function clearSession() {
   expiresAt = 0
   refreshToken = null
   inflight = null
+  refreshBlockedUntil = 0
+  lastRefreshError = null
 }
 
 async function persistRefreshToken(token) {
@@ -55,15 +68,22 @@ async function persistRefreshToken(token) {
   if (auth && auth.refreshToken !== token) await saveAuth({ ...auth, refreshToken: token })
 }
 
+// After a failed refresh (other than an invalid token), don't call the endpoint again for
+// a while: retrying in a loop only burns the API rate limit.
+const REFRESH_COOLDOWN_MS = 5 * 60 * 1000
+let refreshBlockedUntil = 0
+let lastRefreshError = null
+
 /** Exchanges the refresh token for a new access token. Only one refresh runs at a time. */
 export function refreshSession() {
   if (!refreshToken) return Promise.reject(new Error('No session'))
   if (inflight) return inflight
+  if (Date.now() < refreshBlockedUntil) return Promise.reject(lastRefreshError || new Error('Refresh cooling down'))
   const used = refreshToken
   inflight = api.refreshSession(used)
     .then(async (res) => {
       const next = readSession(res)
-      if (!next.accessToken) throw new Error('Unexpected refresh response')
+      if (!next.accessToken) throw new Error(`Unexpected refresh response (fields: ${shapeOf(res)})`)
       if (refreshToken !== used) return accessToken // logged out / replaced meanwhile
       setSession(next)
       if (next.refreshToken && next.refreshToken !== used) await persistRefreshToken(next.refreshToken)
@@ -74,6 +94,9 @@ export function refreshSession() {
       if (e?.status === 401 || e?.status === 400) {
         clearSession()
         onExpired?.()
+      } else {
+        refreshBlockedUntil = Date.now() + REFRESH_COOLDOWN_MS
+        lastRefreshError = e
       }
       throw e
     })
