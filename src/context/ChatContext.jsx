@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react'
-import { api, isConfigured, isValidId, getChatKey, normalizeMessage } from '../services/api'
+import { api, isConfigured, isValidId, getChatKey, normalizeMessage, objectIdFromRef } from '../services/api'
 import { deriveChatKey, encryptText, decryptText, encryptFile, isEncrypted, signMessage, verifyMessage } from '../services/crypto'
 import { startRealtime } from '../services/realtime'
 import { getAccessToken } from '../services/session'
@@ -234,10 +234,13 @@ export function ChatProvider({ children }) {
     let previewText
     const base = { id, chatKey, senderId: userId, recipientId: otherId, createdAt: Date.now() }
     if (draft.file) {
+      // Encrypted before upload; the storage only ever sees ciphertext. The real mime
+      // type travels inside the encrypted content.
+      const kind = draft.file.type?.startsWith('video/') ? 'video' : 'image'
       const blob = await encryptFile(key, draft.file, chatKey)
-      const mediaUrl = (await api.uploadFile(blob, `chat/${chatKey.replace(':', '_')}`, 'image.bin')).toString()
-      msg = { ...base, type: 'image', mediaUrl, content: await encryptText(key, draft.file.type || 'image/jpeg', chatKey) }
-      previewText = '📷 Photo'
+      const mediaUrl = await api.uploadFile(blob, `chat/${chatKey.replace(':', '_')}`, `${kind}.bin`)
+      msg = { ...base, type: kind, mediaUrl, content: await encryptText(key, draft.file.type || (kind === 'video' ? 'video/mp4' : 'image/jpeg'), chatKey) }
+      previewText = kind === 'video' ? '🎥 Video' : '📷 Photo'
     } else {
       msg = { ...base, type: 'text', mediaUrl: null, content: await encryptText(key, draft.text, chatKey) }
       previewText = draft.text
@@ -264,6 +267,9 @@ export function ChatProvider({ children }) {
     const signature = await signMessage(keys.signPrivateKey, message, { tombstone: true })
     await api.deleteMessageForEveryone(message.id, signature)
     notifyUpdate(message.recipientId, message.id)
+    // Also remove the encrypted file from storage (best effort)
+    const objectId = objectIdFromRef(message.mediaUrl)
+    if (objectId) api.deleteObject(objectId).catch(() => {})
   }, [userId, keys, notifyUpdate])
 
   // ---- Session lifecycle: polling, realtime, outbox ----

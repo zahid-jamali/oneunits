@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
+import useMediaUrl from '../hooks/useMediaUrl'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { useChat } from '../context/ChatContext'
@@ -14,6 +15,7 @@ export default function Profile() {
   const [displayName, setDisplayName] = useState('')
   const [bio, setBio] = useState('')
   const [avatarUrl, setAvatarUrl] = useState('')
+  const avatarSrc = useMediaUrl(avatarUrl)
   const [avatarPreview, setAvatarPreview] = useState(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -118,9 +120,9 @@ export default function Profile() {
                 alt="Profile preview"
                 className="w-28 h-28 rounded-full object-cover border-4 border-paint-border"
               />
-            ) : avatarUrl ? (
+            ) : avatarSrc ? (
               <img
-                src={avatarUrl}
+                src={avatarSrc}
                 alt="Profile picture"
                 className="w-28 h-28 rounded-full object-cover border-4 border-paint-border"
               />

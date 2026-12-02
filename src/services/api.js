@@ -40,6 +40,16 @@ const httpsUrl = (v) => {
 }
 export const isValidId = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v)
 
+// Files live in a PRIVATE bucket, so rows store a reference to the storage object
+// ("zxobj:<objectId>") and the app asks for a short-lived download link when showing it.
+// Older rows may still hold a plain https URL.
+export const OBJECT_REF_PREFIX = 'zxobj:'
+const OBJECT_REF_RE = /^zxobj:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+export const objectIdFromRef = (ref) => (typeof ref === 'string' && OBJECT_REF_RE.test(ref) ? ref.slice(OBJECT_REF_PREFIX.length) : null)
+const mediaRef = (v) => (objectIdFromRef(v) ? v : httpsUrl(v))
+const MESSAGE_TYPES = new Set(['text', 'image', 'video'])
+const downloadUrlCache = new Map() // objectId -> { url, until }
+
 export function normalizeProfile(row) {
   if (!row || !isValidId(row.id)) return null
   const email = str(row.email, 254)
@@ -48,7 +58,7 @@ export function normalizeProfile(row) {
     email,
     displayName: str(row.display_name, 60).trim() || email || 'Unknown',
     bio: str(row.bio, 300),
-    avatarUrl: httpsUrl(row.avatar_url),
+    avatarUrl: mediaRef(row.avatar_url),
     publicKey: keyStr(row.public_key),
     signPublicKey: keyStr(row.sign_public_key),
   }
@@ -62,8 +72,8 @@ export function normalizeMessage(row) {
     senderId: row.sender_id,
     recipientId: row.recipient_id,
     content: str(row.content, 200000),
-    type: row.type === 'image' ? 'image' : 'text',
-    mediaUrl: httpsUrl(row.media_url) || null,
+    type: MESSAGE_TYPES.has(row.type) ? row.type : 'text',
+    mediaUrl: mediaRef(row.media_url) || null,
     createdAt: toMs(row.created_at),
     readAt: toMs(row.read_at),
     signature: str(row.signature, 200),
@@ -343,18 +353,66 @@ class ZinprexAPI {
   }
 
   // ===== STORAGE =====
-  async uploadFile(file, folder, name = file.name || 'file') {
+  // Zinprex storage (verified against the live API):
+  //   POST {objects}/upload-url {objectKey, contentType, sizeBytes}
+  //        -> {objectId, objectKey, uploadUrl, method, headers, expiresInSeconds}
+  //   PUT  uploadUrl (direct to Cloudflare R2) with the returned headers
+  //   POST {objects}/{objectId}/complete            -> {object: {status: 'ready', ...}}
+  //   GET  {objects}/{objectId}/download-url        -> {downloadUrl, expiresInSeconds}
+  //   DELETE {objects}/{objectId}                    -> 204
+  // The direct PUT/GET to R2 needs CORS on the storage side for browser use.
+  storagePath(suffix = '') {
     if (!PROJECT_ID || !BUCKET_ID) throw new ApiError('Storage is not configured', 0)
-    const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '_')
-    const filePath = `${folder}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`
+    return `/projects/${PROJECT_ID}/storage/buckets/${encodeURIComponent(BUCKET_ID)}/objects${suffix}`
+  }
+
+  /** Uploads a Blob and returns a reference ("zxobj:<objectId>") to store in a row. */
+  async uploadFile(file, folder, name = file.name || 'file') {
+    const safeName = String(name).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80)
+    const objectKey = `${folder}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`
     const contentType = file.type || 'application/octet-stream'
-    const { uploadUrl, publicUrl } = await this.request(
-      `/projects/${PROJECT_ID}/storage/buckets/${BUCKET_ID}/objects/presigned-upload`,
-      { method: 'POST', body: JSON.stringify({ filePath, contentType, expiresInSeconds: 300 }) }
-    )
-    const res = await fetch(uploadUrl, { method: 'PUT', headers: { 'Content-Type': contentType }, body: file })
-    if (!res.ok) throw new ApiError('Upload failed', res.status)
-    return publicUrl
+    if (!file.size) throw new ApiError('The file is empty', 0)
+    const up = await this.request(this.storagePath('/upload-url'), {
+      method: 'POST',
+      body: JSON.stringify({ objectKey, contentType, sizeBytes: file.size }),
+    })
+    if (!up?.uploadUrl || !up?.objectId) throw new ApiError('Upload could not be started', 0)
+    let res
+    try {
+      res = await fetch(up.uploadUrl, {
+        method: up.method || 'PUT',
+        headers: { 'Content-Type': contentType, ...(up.headers || {}) },
+        body: file,
+      })
+    } catch {
+      // Network failure or the storage host refusing the browser (missing CORS)
+      throw new ApiError('Upload blocked: storage did not accept the file from this app', 0)
+    }
+    if (!res.ok) throw new ApiError(`Upload failed (${res.status})`, res.status)
+    await this.request(this.storagePath(`/${up.objectId}/complete`), { method: 'POST', body: '{}' })
+    return `${OBJECT_REF_PREFIX}${up.objectId}`
+  }
+
+  /** Short-lived link for a stored object (cached until shortly before it expires). */
+  async getDownloadUrl(objectId) {
+    const hit = downloadUrlCache.get(objectId)
+    if (hit && hit.until > Date.now()) return hit.url
+    const res = await this.request(this.storagePath(`/${encodeURIComponent(objectId)}/download-url`))
+    const url = httpsUrl(res?.downloadUrl)
+    if (!url) throw new ApiError('No download link for this file', 0)
+    const ttl = Math.max(60, Number(res.expiresInSeconds) || 300) * 1000
+    downloadUrlCache.set(objectId, { url, until: Date.now() + ttl - 30000 })
+    return url
+  }
+
+  /** Resolves a stored reference (zxobj:… or a legacy https URL) to a URL the browser can load. */
+  async resolveMedia(ref) {
+    const id = objectIdFromRef(ref)
+    return id ? this.getDownloadUrl(id) : httpsUrl(ref) || null
+  }
+
+  deleteObject(objectId) {
+    return this.request(this.storagePath(`/${encodeURIComponent(objectId)}`), { method: 'DELETE' })
   }
 
   // ===== REALTIME BROADCAST =====

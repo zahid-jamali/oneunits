@@ -10,6 +10,8 @@ import Avatar from '../components/Avatar'
 import { SheetButton } from './ChatList'
 
 const POLL_FAST_MS = 5000 // realtime socket down
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+const MAX_VIDEO_BYTES = 25 * 1024 * 1024 // encrypted in memory on the phone, so keep it modest
 const POLL_SLOW_MS = 30000 // safety net when realtime is up
 
 const signature = (list) => list.map((m) => `${m.id}${m.readAt ? 'r' : ''}${m.deletedForEveryone ? 'x' : ''}${m.deletedForSender ? 's' : ''}${m.deletedForRecipient ? 'd' : ''}`).join('|')
@@ -155,7 +157,8 @@ export default function ChatScreen() {
   const canSend = !blocked && cryptoState.ok
 
   const doSend = async (draft, id = crypto.randomUUID()) => {
-    const preview = { id, senderId: me, recipientId: otherId, chatKey, type: draft.file ? 'image' : 'text',
+    const kind = draft.file ? (draft.file.type?.startsWith('video/') ? 'video' : 'image') : 'text'
+    const preview = { id, senderId: me, recipientId: otherId, chatKey, type: kind,
       text: draft.text, localUrl: draft.file ? URL.createObjectURL(draft.file) : null, createdAt: Date.now(), status: 'sending', draft }
     setPending((p) => [...p.filter((x) => x.id !== id), preview])
     try {
@@ -178,12 +181,14 @@ export default function ChatScreen() {
     doSend({ text: content })
   }
 
-  const handleImage = async (e) => {
+  const handleMedia = async (e) => {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    if (!file.type.startsWith('image/')) return alert('Please choose an image')
-    if (file.size > 10 * 1024 * 1024) return alert('Image must be under 10MB')
+    const isVideo = file.type.startsWith('video/')
+    if (!isVideo && !file.type.startsWith('image/')) return alert('Please choose a photo or a video')
+    if (isVideo && file.size > MAX_VIDEO_BYTES) return alert('Video must be under 25MB')
+    if (!isVideo && file.size > MAX_IMAGE_BYTES) return alert('Photo must be under 10MB')
     setUploading(true)
     await doSend({ file })
     setUploading(false)
@@ -333,10 +338,12 @@ export default function ChatScreen() {
                     <span className="italic text-sm opacity-70">🚫 This message was deleted</span>
                   ) : msg.decryptError ? (
                     <span className="italic text-sm opacity-70">🔒 {msg.decryptError}</span>
-                  ) : msg.type === 'image' ? (
+                  ) : msg.type === 'image' || msg.type === 'video' ? (
                     msg.localUrl
-                      ? <img src={msg.localUrl} alt="Sending" className="max-w-[240px] max-h-80 rounded-lg opacity-80" />
-                      : <EncryptedImage msg={msg} otherId={otherId} getChatCrypto={getChatCrypto} />
+                      ? (msg.type === 'video'
+                        ? <video src={msg.localUrl} className="max-w-[240px] max-h-80 rounded-lg opacity-80" muted playsInline />
+                        : <img src={msg.localUrl} alt="Sending" className="max-w-[240px] max-h-80 rounded-lg opacity-80" />)
+                      : <EncryptedMedia msg={msg} otherId={otherId} getChatCrypto={getChatCrypto} />
                   ) : (
                     <p className="text-sm whitespace-pre-wrap break-words">{msg.text}</p>
                   )}
@@ -370,14 +377,14 @@ export default function ChatScreen() {
         <div className="bg-paint-toolbar border-t border-paint-border pb-[env(safe-area-inset-bottom)]">
           <div className="flex items-end gap-2 p-3">
             <button onClick={() => openFilePicker(fileRef.current)} disabled={uploading || !canSend || !online}
-              className="p-3 rounded-full bg-paint-surface hover:bg-paint-surfaceHover text-paint-text flex-shrink-0 disabled:opacity-50" aria-label="Send photo">
+              className="p-3 rounded-full bg-paint-surface hover:bg-paint-surfaceHover text-paint-text flex-shrink-0 disabled:opacity-50" aria-label="Send photo or video">
               {uploading ? (
                 <span className="block w-5 h-5 border-2 border-paint-primary border-t-transparent rounded-full animate-spin" />
               ) : (
                 <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
               )}
             </button>
-            <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={handleImage} />
+            <input ref={fileRef} type="file" accept="image/*,video/*" className="hidden" onChange={handleMedia} />
             <textarea
               value={text}
               onChange={(e) => setText(e.target.value)}
@@ -448,35 +455,39 @@ function LockIcon() {
   )
 }
 
-// Downloads an encrypted image, decrypts it in memory and shows it via a blob: URL
-const imageCache = new Map()
-function EncryptedImage({ msg, otherId, getChatCrypto }) {
-  const [src, setSrc] = useState(imageCache.get(msg.id) || null)
+// Downloads an encrypted photo/video, decrypts it in memory and shows it via a blob: URL.
+// The file lives in a private bucket: a short-lived download link is requested first.
+const mediaCache = new Map() // message id -> blob: URL
+function EncryptedMedia({ msg, otherId, getChatCrypto }) {
+  const [src, setSrc] = useState(mediaCache.get(msg.id) || null)
   const [failed, setFailed] = useState(false)
+  const isVideo = msg.type === 'video'
 
   useEffect(() => {
     if (src) return
     let cancelled = false
     ;(async () => {
       try {
-        if (!/^https:\/\//i.test(msg.mediaUrl || '')) throw new Error('bad url')
+        const url = await api.resolveMedia(msg.mediaUrl)
+        if (!url) throw new Error('no file')
         const { key } = await getChatCrypto(otherId)
         if (!key) throw new Error('no key')
-        const res = await fetch(msg.mediaUrl, { referrerPolicy: 'no-referrer' })
+        const res = await fetch(url, { referrerPolicy: 'no-referrer' })
         if (!res.ok) throw new Error('download failed')
-        const blob = await decryptFile(key, await res.arrayBuffer(), msg.chatKey, msg.text || 'image/jpeg')
-        const url = URL.createObjectURL(blob)
-        imageCache.set(msg.id, url)
-        if (!cancelled) setSrc(url)
+        const blob = await decryptFile(key, await res.arrayBuffer(), msg.chatKey, msg.text, isVideo ? 'video' : 'image')
+        const objectUrl = URL.createObjectURL(blob)
+        mediaCache.set(msg.id, objectUrl)
+        if (!cancelled) setSrc(objectUrl)
       } catch {
         if (!cancelled) setFailed(true)
       }
     })()
     return () => { cancelled = true }
-  }, [msg, otherId, getChatCrypto, src])
+  }, [msg, otherId, getChatCrypto, src, isVideo])
 
-  if (failed) return <span className="italic text-sm opacity-70">🖼 Image unavailable</span>
+  if (failed) return <span className="italic text-sm opacity-70">{isVideo ? '🎥 Video unavailable' : '🖼 Image unavailable'}</span>
   if (!src) return <div className="w-48 h-48 rounded-lg bg-black/20 animate-pulse" />
+  if (isVideo) return <video src={src} controls playsInline preload="metadata" className="max-w-[260px] max-h-80 rounded-lg bg-black" />
   return (
     <a href={src} target="_blank" rel="noreferrer">
       <img src={src} alt="Shared" className="max-w-[240px] max-h-80 rounded-lg" />

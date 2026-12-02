@@ -22,8 +22,10 @@ const SW_CLEANUP_FILE = `sw-cleanup-${BUILD_ID}.js`
 // out. Not applied to the dev server because Vite injects inline scripts for HMR.
 const CSP = [
   "default-src 'self'",
-  "connect-src 'self' https://api.zinprex.com wss://api.zinprex.com",
+  // Files are uploaded to / downloaded from Zinprex storage on Cloudflare R2 via signed URLs
+  "connect-src 'self' https://api.zinprex.com wss://api.zinprex.com https://*.r2.cloudflarestorage.com",
   "img-src 'self' data: blob: https:",
+  "media-src 'self' blob:",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com",
   "worker-src 'self'",

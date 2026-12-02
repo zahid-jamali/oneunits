@@ -166,9 +166,18 @@ export function clearKeyCache() {
 // Only these types may be turned into a blob: URL. Anything else (e.g. text/html or
 // image/svg+xml sent by a malicious peer) could run script in our origin when opened.
 const SAFE_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif', 'image/heic', 'image/heif'])
+const SAFE_VIDEO_TYPES = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/3gpp', 'video/x-matroska'])
 export function safeImageType(type) {
   const t = String(type || '').toLowerCase().trim()
   return SAFE_IMAGE_TYPES.has(t) ? t : 'image/jpeg'
+}
+export function safeVideoType(type) {
+  const t = String(type || '').toLowerCase().trim()
+  return SAFE_VIDEO_TYPES.has(t) ? t : 'video/mp4'
+}
+/** Safe blob type for a decrypted attachment of the given message kind. */
+export function safeMediaType(kind, type) {
+  return kind === 'video' ? safeVideoType(type) : safeImageType(type)
 }
 
 // ---- text ----
@@ -204,10 +213,11 @@ export async function encryptFile(key, file, chatKey) {
   return new Blob([out], { type: 'application/octet-stream' })
 }
 
-export async function decryptFile(key, buffer, chatKey, mime = 'image/jpeg') {
+/** `kind` is the message type ('image' | 'video'); the mime type is forced into that kind's allowlist. */
+export async function decryptFile(key, buffer, chatKey, mime = 'image/jpeg', kind = 'image') {
   const bytes = new Uint8Array(buffer)
   const pt = await subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(0, 12), additionalData: enc.encode(chatKey) }, key, bytes.subarray(12))
-  return new Blob([pt], { type: safeImageType(mime) })
+  return new Blob([pt], { type: safeMediaType(kind, mime) })
 }
 
 // ---- safety number (verify keys in person) ----
